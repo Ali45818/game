@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>صائد النجوم بيدك</title>
+<style>
+:root{--bg:#0b1026;--fg:#f5f7ff;--accent:#ffd54a;--card:#1a2250;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0b1026;--fg:#f5f7ff;--accent:#ffd54a;--card:#1a2250}}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;overflow:hidden}
+#wrap{position:relative;height:100%}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+video{position:absolute;bottom:8px;left:8px;width:110px;border-radius:10px;opacity:.55;transform:scaleX(-1);display:none}
+#hud{position:absolute;top:8px;left:0;right:0;display:flex;justify-content:space-between;padding:0 14px;font-size:18px;pointer-events:none}
+#panel{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:rgba(11,16,38,.88);text-align:center;padding:24px}
+#panel h1{margin:0;font-size:28px}
+#panel p{margin:0;max-width:320px;line-height:1.7;opacity:.9}
+button{background:var(--accent);color:#1b1b1b;border:0;border-radius:14px;padding:12px 26px;font-size:18px;font-weight:700;cursor:pointer}
+button.alt{background:var(--card);color:var(--fg)}
+#status{font-size:14px;opacity:.8;min-height:20px}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="c"></canvas>
+<video id="v" playsinline muted></video>
+<div id="hud"><span id="score">النقاط: 0</span><span id="lives">❤️❤️❤️</span></div>
+<div id="panel">
+<h1>⭐ صائد النجوم بيدك</h1>
+<p>حرّك سبابتك أمام الكاميرا للإمساك بالنجوم ⭐ وتجنّب القنابل 💣. لديك ثلاث محاولات.</p>
+<button id="camBtn">ابدأ بالكاميرا ✋</button>
+<button id="mouseBtn" class="alt">العب بالإصبع أو الفأرة</button>
+<div id="status"></div>
+</div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
+<script>
+const cv=document.getElementById('c'),ctx=cv.getContext('2d'),vid=document.getElementById('v');
+const panel=document.getElementById('panel'),statusEl=document.getElementById('status');
+let W=0,H=0;
+function resize(){const d=devicePixelRatio||1;W=cv.clientWidth;H=cv.clientHeight;cv.width=W*d;cv.height=H*d;ctx.setTransform(d,0,0,d,0,0)}
+addEventListener('resize',resize);resize();
+
+let cur={x:W/2,y:H*0.7},target={x:W/2,y:H*0.7},handSeen=0;
+let items=[],score=0,lives=3,best=0,running=false,spawn=0,last=0,elapsed=0,popups=[];
+
+function setPointer(e){const r=cv.getBoundingClientRect();target.x=e.clientX-r.left;target.y=e.clientY-r.top}
+cv.addEventListener('pointermove',e=>{if(performance.now()-handSeen>600)setPointer(e)});
+cv.addEventListener('pointerdown',e=>{if(performance.now()-handSeen>600)setPointer(e)});
+
+function reset(){items=[];score=0;lives=3;spawn=0;elapsed=0;popups=[];running=true;panel.style.display='none';hud()}
+function hud(){document.getElementById('score').textContent='النقاط: '+score;document.getElementById('lives').textContent='❤️'.repeat(Math.max(lives,0))||'💔'}
+function endGame(){running=false;best=Math.max(best,score);
+panel.style.display='flex';
+panel.querySelector('h1').textContent='انتهت اللعبة';
+panel.querySelector('p').textContent='نقاطك: '+score+' — أفضل نتيجة: '+best;
+document.getElementById('camBtn').textContent=camOn?'العب مجددًا':'ابدأ بالكاميرا ✋';
+document.getElementById('mouseBtn').textContent=camOn?'العب بالإصبع أو الفأرة':'العب بالإصبع أو الفأرة';}
+
+let camOn=false,hands=null,stream=null;
+async function startCamera(){
+  statusEl.textContent='جارٍ تشغيل الكاميرا…';
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480},audio:false});
+    vid.srcObject=stream;await vid.play();vid.style.display='block';
+    hands=new Hands({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/'+f});
+    hands.setOptions({maxNumHands:1,modelComplexity:0,minDetectionConfidence:.6,minTrackingConfidence:.5});
+    hands.onResults(res=>{
+      if(res.multiHandLandmarks&&res.multiHandLandmarks[0]){
+        const p=res.multiHandLandmarks[0][8];
+        target.x=(1-p.x)*W;target.y=p.y*H;handSeen=performance.now();
+      }
+    });
+    await Promise.race([hands.initialize(),new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')),20000))]);
+    camOn=true;loop2();return true;
+  }catch(err){
+    statusEl.textContent='تعذّر تشغيل تتبّع اليد هنا، يمكنك اللعب بالإصبع أو الفأرة.';
+    if(stream){stream.getTracks().forEach(t=>t.stop())}
+    vid.style.display='none';camOn=false;return false;
+  }
+}
+async function loop2(){
+  if(!camOn)return;
+  try{if(vid.readyState>=2)await hands.send({image:vid})}catch(e){}
+  requestAnimationFrame(loop2);
+}
+document.getElementById('camBtn').onclick=async()=>{
+  if(!camOn){const ok=await startCamera();if(!ok)return}
+  reset();
+};
+document.getElementById('mouseBtn').onclick=()=>reset();
+
+function addItem(){
+  const bomb=Math.random()<Math.min(.18+elapsed/400,.35);
+  const r=bomb?24:22;
+  items.push({x:r+Math.random()*(W-2*r),y:-r,r,vy:(110+Math.random()*60)*(1+elapsed/90),bomb,rot:Math.random()*6});
+}
+function frame(t){
+  const dt=Math.min((t-last)/1000||0,.05);last=t;
+  cur.x+=(target.x-cur.x)*Math.min(1,dt*18);cur.y+=(target.y-cur.y)*Math.min(1,dt*18);
+  ctx.clearRect(0,0,W,H);
+  const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,'#0b1026');g.addColorStop(1,'#1d2a66');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  if(running){
+    elapsed+=dt;spawn-=dt;
+    if(spawn<=0){addItem();spawn=Math.max(.35,.9-elapsed/120)}
+    for(const it of items){it.y+=it.vy*dt;it.rot+=dt*2}
+    for(let i=items.length-1;i>=0;i--){
+      const it=items[i];
+      if(Math.hypot(it.x-cur.x,it.y-cur.y)<it.r+26){
+        if(it.bomb){lives--;popups.push({x:it.x,y:it.y,t:'💥',a:1});hud();if(lives<=0){endGame()}}
+        else{score++;popups.push({x:it.x,y:it.y,t:'+1',a:1});hud()}
+        items.splice(i,1);continue;
+      }
+      if(it.y>H+it.r)items.splice(i,1);
+    }
+  }
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  for(const it of items){ctx.font=(it.r*2)+'px serif';ctx.fillText(it.bomb?'💣':'⭐',it.x,it.y)}
+  for(let i=popups.length-1;i>=0;i--){
+    const p=popups[i];p.a-=dt*1.5;p.y-=dt*40;
+    if(p.a<=0){popups.splice(i,1);continue}
+    ctx.globalAlpha=p.a;ctx.font='bold 26px system-ui';ctx.fillStyle='#ffd54a';ctx.fillText(p.t,p.x,p.y);ctx.globalAlpha=1;
+  }
+  ctx.beginPath();ctx.arc(cur.x,cur.y,26,0,7);ctx.strokeStyle='#7fe0ff';ctx.lineWidth=4;ctx.stroke();
+  ctx.beginPath();ctx.arc(cur.x,cur.y,6,0,7);ctx.fillStyle='#7fe0ff';ctx.fill();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
