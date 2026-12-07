@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>عدّاء الشوارع بجسمك</title>
+<style>
+:root{--bg:#0b1026;--fg:#f5f7ff;--accent:#ffd54a;--card:#1a2250;box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif;overflow:hidden}
+#wrap{position:relative;height:100%}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+video{position:absolute;bottom:8px;left:8px;width:90px;border-radius:10px;opacity:.6;transform:scaleX(-1);display:none}
+#hud{position:absolute;top:8px;left:0;right:0;display:flex;justify-content:space-between;padding:0 14px;font-size:20px;font-weight:700;pointer-events:none;text-shadow:0 1px 4px #000}
+#msg{position:absolute;top:38%;left:0;right:0;text-align:center;font-size:30px;font-weight:800;text-shadow:0 2px 6px #000;pointer-events:none}
+#panel{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;background:rgba(11,16,38,.9);text-align:center;padding:24px}
+#panel h1{margin:0;font-size:28px}
+#panel p{margin:0;max-width:340px;line-height:1.8;opacity:.92}
+button{background:var(--accent);color:#1b1b1b;border:0;border-radius:14px;padding:12px 26px;font-size:18px;font-weight:700;cursor:pointer}
+button.alt{background:var(--card);color:var(--fg)}
+#status{font-size:14px;opacity:.85;min-height:20px;max-width:320px}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="c"></canvas>
+<video id="v" playsinline muted></video>
+<div id="hud"><span id="score">النقاط: 0</span><span id="coins">🪙 0</span></div>
+<div id="msg"></div>
+<div id="panel">
+<h1>🏃 عدّاء الشوارع بجسمك</h1>
+<p>أنت الشخصية! ضع الجوال بعيدًا ليظهر جسمك من الرأس حتى الركبتين.<br>
+↔️ خطوة أو ميل جانبي: تغيير المسار<br>
+⬆️ اقفز: لتجاوز الحواجز الصفراء<br>
+⬇️ انحنِ: للمرور تحت الحواجز العلوية<br>
+🚫 الصناديق الحمراء: غيّر المسار</p>
+<button id="camBtn">ابدأ بالكاميرا 📷</button>
+<button id="keyBtn" class="alt">العب بالسحب أو الأسهم</button>
+<div id="status"></div>
+</div>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/pose.js"></script>
+<script>
+const cv=document.getElementById('c'),ctx=cv.getContext('2d'),vid=document.getElementById('v');
+const panel=document.getElementById('panel'),statusEl=document.getElementById('status'),msgEl=document.getElementById('msg');
+let W=0,H=0,hor=0,floorY=0;
+function resize(){const d=devicePixelRatio||1;W=cv.clientWidth;H=cv.clientHeight;cv.width=W*d;cv.height=H*d;ctx.setTransform(d,0,0,d,0,0);hor=H*0.3;floorY=H*0.84}
+addEventListener('resize',resize);resize();
+
+const pr=z=>1/(1+z*0.1);
+function px(l,z){const p=pr(z);return{x:W/2+(l-1)*W*0.30*p,y:hor+(floorY-hor)*p,s:p}}
+
+let state='menu',laneX=1,target=1,jumpT=0,duckT=0,duck=false;
+const JD=0.75;
+let speed=16,dist=0,coins=0,best=0,items=[],spawnD=0,calibT=0,samples=[],base=null,lastLm=null,camOn=false,pose=null,stream=null,runPhase=0,last=0;
+
+function reset(){laneX=1;target=1;jumpT=0;duckT=0;duck=false;speed=16;dist=0;coins=0;items=[];spawnD=10;runPhase=0;hudUpd()}
+function score(){return Math.floor(dist/2)+coins*5}
+function hudUpd(){document.getElementById('score').textContent='النقاط: '+score();document.getElementById('coins').textContent='🪙 '+coins}
+
+/* ---------- camera + pose ---------- */
+async function startCamera(){
+  statusEl.textContent='جارٍ تشغيل الكاميرا…';
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480},audio:false});
+    vid.srcObject=stream;await vid.play();vid.style.display='block';
+    pose=new Pose({locateFile:f=>'https://cdn.jsdelivr.net/npm/@mediapipe/pose@0.5.1675469404/'+f});
+    pose.setOptions({modelComplexity:0,smoothLandmarks:true,minDetectionConfidence:.5,minTrackingConfidence:.5});
+    pose.onResults(r=>{lastLm=r.poseLandmarks||null});
+    await Promise.race([pose.initialize(),new Promise((_,j)=>setTimeout(()=>j(0),25000))]);
+    camOn=true;sendLoop();return true;
+  }catch(e){
+    statusEl.textContent='تعذّر تشغيل الكاميرا. تأكد من فتح الرابط عبر https والسماح بالكاميرا، أو العب بالسحب.';
+    if(stream)stream.getTracks().forEach(t=>t.stop());
+    vid.style.display='none';camOn=false;return false;
+  }
+}
+async function sendLoop(){
+  if(!camOn)return;
+  try{if(vid.readyState>=2)await pose.send({image:vid})}catch(e){}
+  requestAnimationFrame(sendLoop);
+}
+document.getElementById('camBtn').onclick=async()=>{
+  if(!camOn){const ok=await startCamera();if(!ok)return}
+  beginCalib();
+};
+document.getElementById('keyBtn').onclick=()=>{reset();state='run';panel.style.display='none'};
+
+function beginCalib(){reset();state='calib';calibT=3;samples=[];panel.style.display='none'}
+function shoulders(){
+  if(!lastLm)return null;const a=lastLm[11],b=lastLm[12];
+  if(!a||!b||a.visibility<.5||b.visibility<.5)return null;
+  return{x:1-(a.x+b.x)/2,y:(a.y+b.y)/2,w:Math.abs(a.x-b.x)};
+}
+
+/* ---------- keyboard / swipe ---------- */
+addEventListener('keydown',e=>{
+  if(state!=='run')return;
+  if(e.key==='ArrowLeft')target=Math.max(0,target-1);
+  if(e.key==='ArrowRight')target=Math.min(2,target+1);
+  if(e.key==='ArrowUp'&&jumpT===0)jumpT=0.001;
+  if(e.key==='ArrowDown')duckT=0.6;
+});
+let sx=0,sy=0;
+cv.addEventListener('pointerdown',e=>{sx=e.clientX;sy=e.clientY});
+cv.addEventListener('pointerup',e=>{
+  if(state!=='run')return;
+  const dx=e.clientX-sx,dy=e.clientY-sy;
+  if(Math.abs(dx)<25&&Math.abs(dy)<25)return;
+  if(Math.abs(dx)>Math.abs(dy)){target=Math.max(0,Math.min(2,target+(dx>0?1:-1)))}
+  else if(dy<0){if(jumpT===0)jumpT=0.001}else duckT=0.6;
+});
+
+/* ---------- game logic ---------- */
+function spawn(){
+  const r=Math.random();
+  if(r<0.28){
+    const l=Math.floor(Math.random()*3);
+    for(let i=0;i<6;i++)items.push({t:'coin',lane:l,z:72+i*2.2});
+  }else{
+    const lanes=[0,1,2].sort(()=>Math.random()-.5).slice(0,Math.random()<0.3?2:1);
+    const types=['block','low','high'];
+    for(const l of lanes)items.push({t:types[Math.floor(Math.random()*3)],lane:l,z:72});
+    if(Math.random()<0.5){const free=[0,1,2].find(x=>!lanes.includes(x));items.push({t:'coin',lane:free,z:72});items.push({t:'coin',lane:free,z:74.5})}
+  }
+}
+function crash(){
+  state='over';best=Math.max(best,score());
+  panel.style.display='flex';
+  panel.querySelector('h1').textContent='💥 اصطدمت!';
+  panel.querySelector('p').innerHTML='نقاطك: '+score()+' — أفضل نتيجة: '+best;
+  document.getElementById('camBtn').textContent=camOn?'العب مجددًا 📷':'ابدأ بالكاميرا 📷';
+  document.getElementById('keyBtn').textContent='العب بالسحب أو الأسهم';
+  msgEl.textContent='';
+}
+function update(dt){
+  if(state==='calib'){
+    const s=shoulders();if(s)samples.push(s);
+    calibT-=dt;msgEl.textContent=s?('قف في المنتصف… '+Math.ceil(calibT)):'⚠️ أبعد الجوال ليظهر كتفاك';
+    if(calibT<=0){
+      if(samples.length<10){state='menu';panel.style.display='flex';statusEl.textContent='لم أرَ جسمك بوضوح. أبعد الجوال وحاول مجددًا.';msgEl.textContent='';return}
+      const n=samples.length;base={x:0,y:0,w:0};
+      for(const q of samples){base.x+=q.x/n;base.y+=q.y/n;base.w+=q.w/n}
+      state='run';msgEl.textContent='انطلق!';setTimeout(()=>{if(state==='run')msgEl.textContent=''},800);
+    }
+    return;
+  }
+  if(state!=='run')return;
+  if(camOn&&base){
+    const s=shoulders();
+    if(s){
+      const dx=s.x-base.x;
+      if(dx<-0.45*base.w)target=0;else if(dx>0.45*base.w)target=2;else target=1;
+      if(s.y<base.y-0.3*base.w&&jumpT===0)jumpT=0.001;
+      if(s.y>base.y+0.35*base.w)duckT=0.25;
+    }
+  }
+  speed=Math.min(16+dist/45,34);
+  dist+=speed*dt;runPhase+=dt*speed*0.6;
+  spawnD-=speed*dt;if(spawnD<=0){spawn();spawnD=16+Math.random()*10}
+  laneX+=(target-laneX)*Math.min(1,dt*12);
+  if(jumpT>0){jumpT+=dt;if(jumpT>JD)jumpT=0}
+  if(duckT>0)duckT-=dt;duck=duckT>0&&jumpT===0;
+  const lift=jumpT>0?Math.sin(Math.PI*jumpT/JD):0;
+  for(let i=items.length-1;i>=0;i--){
+    const it=items[i];it.z-=speed*dt;
+    if(it.z<-4){items.splice(i,1);continue}
+    if(it.z<0.9&&it.z>-0.9&&Math.abs(laneX-it.lane)<0.55){
+      if(it.t==='coin'){coins++;items.splice(i,1);hudUpd();continue}
+      if(it.t==='block'||(it.t==='low'&&lift<0.35)||(it.t==='high'&&!duck)){crash();return}
+    }
+  }
+  hudUpd();
+}
+
+/* ---------- drawing ---------- */
+function drawBG(){
+  const g=ctx.createLinearGradient(0,0,0,hor);g.addColorStop(0,'#1e2a78');g.addColorStop(1,'#ff9a5a');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,hor+2);
+  ctx.fillStyle='#2a2f45';ctx.fillRect(0,hor,W,H-hor);
+  // buildings
+  for(let k=0;k<14;k++){
+    const z=k*9-(dist%9);if(z<-2)continue;
+    const p=pr(z),y=hor+(floorY-hor)*p;
+    for(const side of[-1,1]){
+      const bw=0.30*W*p,bh=(0.45+((k*7+(side>0?3:0))%5)*0.08)*H*p;
+      const x=W/2+side*(0.62*W*p+bw/2);
+      ctx.fillStyle=((k+(side>0?1:0))%2)?'#3b4a7a':'#4d3b6e';
+      ctx.fillRect(x-bw/2,y-bh,bw,bh);
+    }
+  }
+  // road
+  const p0=pr(120),p1=pr(-2.5);
+  const y0=hor+(floorY-hor)*p0,y1=hor+(floorY-hor)*p1,half=0.45*W;
+  ctx.fillStyle='#555a6e';
+  ctx.beginPath();ctx.moveTo(W/2-half*p0,y0);ctx.lineTo(W/2+half*p0,y0);ctx.lineTo(W/2+half*p1,y1);ctx.lineTo(W/2-half*p1,y1);ctx.fill();
+  ctx.fillStyle='#e8e8f0';
+  for(let k=0;k<20;k++){
+    const z=k*7-(dist%7);if(z<-2)continue;
+    const pa=pr(z),pb=pr(z+3),ya=hor+(floorY-hor)*pa,yb=hor+(floorY-hor)*pb;
+    for(const s of[-0.5,0.5]){
+      const xa=W/2+s*W*0.30*pa,xb=W/2+s*W*0.30*pb,wa=Math.max(1,0.008*W*pa),wb=Math.max(1,0.008*W*pb);
+      ctx.beginPath();ctx.moveTo(xa-wa,ya);ctx.lineTo(xa+wa,ya);ctx.lineTo(xb+wb,yb);ctx.lineTo(xb-wb,yb);ctx.fill();
+    }
+  }
+}
+function drawItem(it){
+  const o=px(it.lane,it.z),s=o.s,x=o.x,y=o.y;
+  if(it.t==='coin'){
+    const r=0.032*H*s+1;ctx.fillStyle='#ffc928';ctx.beginPath();ctx.arc(x,y-0.07*H*s,r,0,7);ctx.fill();
+    ctx.strokeStyle='#b88600';ctx.lineWidth=Math.max(1,2*s);ctx.stroke();return;
+  }
+  if(it.t==='block'){
+    const w=0.24*W*s,h=0.17*H*s;ctx.fillStyle='#d8333a';ctx.fillRect(x-w/2,y-h,w,h);
+    ctx.fillStyle='#f06a6f';ctx.fillRect(x-w/2,y-h,w,h*0.18);return;
+  }
+  if(it.t==='low'){
+    const w=0.26*W*s,h=0.055*H*s;ctx.fillStyle='#ffd23a';ctx.fillRect(x-w/2,y-h,w,h);
+    ctx.fillStyle='#222';for(let i=0;i<6;i++)ctx.fillRect(x-w/2+i*w/6+w/24,y-h,w/12,h);return;
+  }
+  const pw=0.02*W*s,hw=0.14*W*s;
+  ctx.fillStyle='#8c93a8';ctx.fillRect(x-hw,y-0.19*H*s,pw,0.19*H*s);ctx.fillRect(x+hw-pw,y-0.19*H*s,pw,0.19*H*s);
+  ctx.fillStyle='#2fb36b';ctx.fillRect(x-hw,y-0.19*H*s,hw*2,0.05*H*s);
+  ctx.fillStyle='#fff';ctx.fillRect(x-hw,y-0.145*H*s,hw*2,Math.max(1,0.006*H*s));
+}
+function drawPlayer(){
+  const x=W/2+(laneX-1)*W*0.30,lift=jumpT>0?Math.sin(Math.PI*jumpT/JD)*0.14*H:0;
+  const hs=(duck?0.10:0.17)*H,by=floorY-lift;
+  const bw=0.075*W;
+  ctx.fillStyle='rgba(0,0,0,.35)';ctx.beginPath();ctx.ellipse(x,floorY,bw*0.8,bw*0.22,0,0,7);ctx.fill();
+  const sw=Math.sin(runPhase*2)*0.02*H*(lift>0?0.2:1);
+  ctx.fillStyle='#233a8f';
+  ctx.fillRect(x-bw*0.42,by-hs*0.38-(sw>0?0:-sw*0.0),bw*0.34,hs*0.38+Math.max(0,-sw));
+  ctx.fillRect(x+bw*0.08,by-hs*0.38,bw*0.34,hs*0.38+Math.max(0,sw));
+  ctx.fillStyle='#2aa7ff';
+  const ty=by-hs*0.38-hs*0.34;
+  ctx.beginPath();ctx.roundRect(x-bw*0.5,ty,bw,hs*0.36,8);ctx.fill();
+  ctx.fillRect(x-bw*0.72,ty+hs*0.04,bw*0.2,hs*0.24);ctx.fillRect(x+bw*0.52,ty+hs*0.04,bw*0.2,hs*0.24);
+  const hr=0.036*H,hy=ty-hr*0.7;
+  ctx.save();ctx.beginPath();ctx.arc(x,hy,hr,0,7);ctx.clip();
+  if(camOn&&lastLm&&vid.readyState>=2){
+    const n=lastLm[0],vw=vid.videoWidth,vh=vid.videoHeight,side=vw*0.26;
+    ctx.translate(x,hy);ctx.scale(-1,1);
+    ctx.drawImage(vid,n.x*vw-side/2,n.y*vh-side/2,side,side,-hr,-hr,hr*2,hr*2);
+  }else{ctx.fillStyle='#ffd9b0';ctx.fillRect(x-hr,hy-hr,hr*2,hr*2);ctx.font=(hr*1.6)+'px serif';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('🙂',x,hy)}
+  ctx.restore();
+  ctx.beginPath();ctx.arc(x,hy,hr,0,7);ctx.strokeStyle='#fff';ctx.lineWidth=3;ctx.stroke();
+  ctx.fillStyle='#e23a4a';ctx.beginPath();ctx.arc(x,hy-hr*0.9,hr*0.85,Math.PI,0);ctx.fill();
+}
+function frame(t){
+  const dt=Math.min((t-last)/1000||0,.05);last=t;
+  update(dt);
+  ctx.clearRect(0,0,W,H);drawBG();
+  const arr=items.slice().sort((a,b)=>b.z-a.z);
+  for(const it of arr)if(it.z>0.3)drawItem(it);
+  drawPlayer();
+  for(const it of arr)if(it.z<=0.3)drawItem(it);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
